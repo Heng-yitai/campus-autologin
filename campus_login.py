@@ -1490,7 +1490,7 @@ def wlan_disconnect():
 
 
 def wait_for_association(ssid: str, timeout: float = 18.0,
-                         stable: float = 1.2) -> bool:
+                         stable: float = 1.2, repush_every: float = 0.0) -> bool:
     """等系统**真正**关联上目标网络。
 
     WlanConnect 返回 0 只说明请求被受理。2026-10-08 实测出现过
@@ -1503,10 +1503,16 @@ def wait_for_association(ssid: str, timeout: float = 18.0,
     一两秒又自己切回热点，而程序已经高高兴兴往下走了 —— 接下来等门户
     自然等不到，用户看到的就是"显示已连上、最后说连不上"。
     现在要求连续 stable 秒都停在目标上。
+
+    repush_every > 0 时，等待期间只要发现被连回了别的网，就每隔这么久
+    主动补发一次连接请求。2026-11-28 的日志（35 次关联超时，33 次停在
+    vivo X100s）说明光断开一次没用：网卡一空闲，系统就把热点接回去。
+    与其干等，不如反复抢。
     """
     deadline = time.time() + timeout
     since = None
     last = None
+    last_push = time.time()
     while time.time() < deadline:
         state, cur = get_wlan_state()
         last = (state, cur)
@@ -1519,6 +1525,10 @@ def wait_for_association(ssid: str, timeout: float = 18.0,
             if since is not None:
                 log("刚关联上 %s 就被切走了（当前=%s），重新等" % (ssid, cur or "未连接"))
             since = None
+            if repush_every and (time.time() - last_push >= repush_every):
+                ok, why = connect_wifi_api(ssid)
+                log("等待中被连回 %s，补发连接请求：%s" % (cur or "未连接", why))
+                last_push = time.time()
         time.sleep(0.5)
     log("等待关联超时，最后状态=%s" % (last,))
     return False
@@ -1528,16 +1538,18 @@ def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 3,
                  scan_wait: float = 5.0, assoc_wait: float = 18.0) -> bool:
     """切换到指定 Wi-Fi 并**确认真的连上了**。会断一下网，属正常现象。
 
-    顺序不能变：断开旧网络 → 点名扫描 → 确认目标可见 → WlanConnect → 问系统关联结果。
-    少了最后一步就会"脚本以为成功、其实没连上"。
+    顺序很讲究：**先扫描确认目标在场 → 断开旧网络 → 立刻连目标 → 问系统关联结果**。
 
-    **第 1 次尝试就要先断开**（2026-11-28 改）：
-    以前只有第 2 次才断，前提是"已经在校园网里、只是换了 AP"。但用户反馈的是
-    "连着手机热点 / 别的网时切不过去" —— 这种情况下 Windows 会挂在旧网络上不松手
-    （WlanConnect 返回 0、12 秒后 SSID 还是旧的，10-23、10-31 两次实测都这样），
-    白等一轮才轮到断开重试。现在一上来就先断开，切过去的成功率高得多。
+    2026-11-28 21:14 的真实日志（从 vivo X100s 热点切校园网）：
+        21:14:40  先断开当前连接：WlanDisconnect rc=0
+        21:14:42  定向扫描…（扫描花了约 3 秒）
+        21:14:43  WlanConnect(6#SS-WiFi): profile 模式连接成功
+        21:14:55  等待关联超时，最后状态=('已连接', 'vivo X100s')
+    断开是成功的，但**系统在那 3 秒扫描的空档里自己又连回了热点** ——
+    热点信号 100% 且开着自动连接，Windows 会抢在校园网前面连回去。
+    所以扫描必须放在断开**之前**，断开后只留零点几秒就把连接请求发出去。
 
-    最多试 3 次（间隔 1.5 秒），不再无限折腾网卡。
+    （之前把断开放到循环开头、扫描在其后，反而把空档拉长了，方向是错的。）
     """
     if not ssid:
         return False
@@ -1545,19 +1557,7 @@ def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 3,
     ensure_profile(ssid)                       # 配置丢了先补一份
 
     for n in range(1, attempts + 1):
-        cur = get_current_ssid()
-        if cur and cur != ssid:
-            # 连着别的网：必须先松手，否则 WlanConnect 常常"受理但不生效"
-            ok_d, why_d = wlan_disconnect()
-            log("第 %d/%d 次：当前在 %s，先断开 —— %s"
-                % (n, attempts, cur, why_d))
-            time.sleep(1.5)
-        elif n > 1:
-            # 上一轮"受理了但没切过去"：再断一次，清掉半连接状态
-            ok_d, why_d = wlan_disconnect()
-            log("第 %d/%d 次：再断一次清掉残留状态 —— %s" % (n, attempts, why_d))
-            time.sleep(1.2)
-
+        # ① 先扫描：这一步要 3~5 秒，绝不能放在断开之后
         visible, quality = wlan_scan_target(ssid, wait=scan_wait)
         log("第 %d/%d 次：点名扫描 %s → 可见=%s 信号=%s"
             % (n, attempts, ssid, visible,
@@ -1566,11 +1566,26 @@ def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 3,
             time.sleep(1.0)
             continue
 
+        # ② 再断开旧网络，并且**马上**连目标，不给系统自动重连的机会
+        cur = get_current_ssid()
+        if cur and cur != ssid:
+            ok_d, why_d = wlan_disconnect()
+            log("第 %d/%d 次：当前在 %s，断开 —— %s（立刻转向 %s）"
+                % (n, attempts, cur, why_d, ssid))
+            time.sleep(0.4)          # 只留给网卡进入 disconnected 的时间
+        elif n > 1:
+            ok_d, why_d = wlan_disconnect()
+            log("第 %d/%d 次：再断一次清掉残留状态 —— %s" % (n, attempts, why_d))
+            time.sleep(0.3)
+
         ok, why = connect_wifi_api(ssid)
         log("WlanConnect(%s): %s" % (ssid, why))
-        if ok and wait_for_association(ssid, assoc_wait):
+        # 等待期间会把连接请求反复补发（见 wait_for_association 的 repush_every），
+        # 单靠发一次抢不过"自动连回热点"的系统行为。
+        if ok and wait_for_association(ssid, assoc_wait, repush_every=3.0):
             log("已确认关联上 %s" % ssid)
             return True
+
         log("第 %d/%d 次没连上，稍后重试" % (n, attempts))
         time.sleep(1.5)
 
