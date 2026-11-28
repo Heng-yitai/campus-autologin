@@ -992,7 +992,12 @@ def log(text: str) -> None:
 # --------------------------------------------------------------------------
 # 登录流程
 # --------------------------------------------------------------------------
-PORTAL_WAIT = 25        # 连上 Wi-Fi 后，等认证服务器就绪的最长秒数
+# 连上 Wi-Fi 后，等认证服务器就绪的最长秒数。
+# 原先是 25。原地从校园网一个 AP 跳到另一个 AP 够用，但"从手机热点切过来"
+# 要经历 断开热点 → 关联校园网 → DHCP 重新拿地址 三步，25 秒经常不够，
+# 于是出现"面板说已连上、最后却报连不上"。这里放宽到 40 秒，
+# 期间如果发现 Wi-Fi 被系统自动切回别的网络，会立刻结束等待（见 wait_for_portal）。
+PORTAL_WAIT = 40
 # 校园网在不同区域是不同的 SSID：宿舍楼是 6#SS-WiFi，教学楼是 FYLG-WIFI。
 # 只认一个名字的话，换个楼就会"扫不到"——2026-11-23 教学楼实测踩到。
 # 换学校 / 学校改名：往这里加一项就行，程序会自动挑附近可见的那个。
@@ -1484,33 +1489,55 @@ def wlan_disconnect():
         wlan.WlanCloseHandle(handle, None)
 
 
-def wait_for_association(ssid: str, timeout: float = 12.0) -> bool:
+def wait_for_association(ssid: str, timeout: float = 18.0,
+                         stable: float = 1.2) -> bool:
     """等系统**真正**关联上目标网络。
 
     WlanConnect 返回 0 只说明请求被受理。2026-10-08 实测出现过
     "请求被受理、同一秒关联就失败"（事件日志 ID 8002：特定的网络不可用 / RSSI 255），
     而当时的代码看不出来，只会一路傻等到超时。
     所以这里必须回来问系统：状态是不是"已连接"、SSID 是不是目标。
+
+    stable 是"稳定多久才算数"。以前抓到一次 cur==ssid 就返回 True，
+    从手机热点切过来时会误判：热点信号更强，Windows 可能在关联校园网后
+    一两秒又自己切回热点，而程序已经高高兴兴往下走了 —— 接下来等门户
+    自然等不到，用户看到的就是"显示已连上、最后说连不上"。
+    现在要求连续 stable 秒都停在目标上。
     """
     deadline = time.time() + timeout
+    since = None
     last = None
     while time.time() < deadline:
         state, cur = get_wlan_state()
         last = (state, cur)
         if cur == ssid and state and ("已连接" in state or "connected" in state.lower()):
-            return True
+            if since is None:
+                since = time.time()
+            elif time.time() - since >= stable:
+                return True
+        else:
+            if since is not None:
+                log("刚关联上 %s 就被切走了（当前=%s），重新等" % (ssid, cur or "未连接"))
+            since = None
         time.sleep(0.5)
     log("等待关联超时，最后状态=%s" % (last,))
     return False
 
 
-def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 2,
-                 scan_wait: float = 4.0, assoc_wait: float = 12.0) -> bool:
+def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 3,
+                 scan_wait: float = 5.0, assoc_wait: float = 18.0) -> bool:
     """切换到指定 Wi-Fi 并**确认真的连上了**。会断一下网，属正常现象。
 
-    顺序不能变：点名扫描 → 确认目标可见 → WlanConnect → 问系统关联结果。
+    顺序不能变：断开旧网络 → 点名扫描 → 确认目标可见 → WlanConnect → 问系统关联结果。
     少了最后一步就会"脚本以为成功、其实没连上"。
-    最多试 2 次（间隔 1.5 秒），不再无限折腾网卡。
+
+    **第 1 次尝试就要先断开**（2026-11-28 改）：
+    以前只有第 2 次才断，前提是"已经在校园网里、只是换了 AP"。但用户反馈的是
+    "连着手机热点 / 别的网时切不过去" —— 这种情况下 Windows 会挂在旧网络上不松手
+    （WlanConnect 返回 0、12 秒后 SSID 还是旧的，10-23、10-31 两次实测都这样），
+    白等一轮才轮到断开重试。现在一上来就先断开，切过去的成功率高得多。
+
+    最多试 3 次（间隔 1.5 秒），不再无限折腾网卡。
     """
     if not ssid:
         return False
@@ -1518,11 +1545,18 @@ def connect_wifi(ssid: str, iface: str = WIFI_IFACE, attempts: int = 2,
     ensure_profile(ssid)                       # 配置丢了先补一份
 
     for n in range(1, attempts + 1):
-        if n > 1:
-            # 上一轮"受理了但没切过去"：先断开当前连接，逼它松手
+        cur = get_current_ssid()
+        if cur and cur != ssid:
+            # 连着别的网：必须先松手，否则 WlanConnect 常常"受理但不生效"
             ok_d, why_d = wlan_disconnect()
-            log("先断开当前连接：%s" % why_d)
+            log("第 %d/%d 次：当前在 %s，先断开 —— %s"
+                % (n, attempts, cur, why_d))
             time.sleep(1.5)
+        elif n > 1:
+            # 上一轮"受理了但没切过去"：再断一次，清掉半连接状态
+            ok_d, why_d = wlan_disconnect()
+            log("第 %d/%d 次：再断一次清掉残留状态 —— %s" % (n, attempts, why_d))
+            time.sleep(1.2)
 
         visible, quality = wlan_scan_target(ssid, wait=scan_wait)
         log("第 %d/%d 次：点名扫描 %s → 可见=%s 信号=%s"
@@ -1629,50 +1663,88 @@ def internet_ok(timeout: float = VERIFY_TIMEOUT, rounds: int = 2) -> bool:
 
 
 def probe_portal(timeout: float = 1.5) -> bool:
-    """认证服务器是否可达。只做 TCP 探测，不发送任何认证请求。"""
-    s = socket.socket()
-    s.settimeout(timeout)
-    try:
-        s.connect((PORTAL_HOST, 80))
-        return True
-    except Exception:
-        return False
-    finally:
-        s.close()
+    """认证服务器是否可达。只做 TCP 探测，不发送任何认证请求。
+
+    探两个端口：认证接口实际用的是 801，但有些部署 80 也开着。
+    原代码只探 80 —— 碰上 80 关掉、只留 801 的部署，就会一路等到超时，
+    最后报"连上 Wi-Fi 了但上不了网"，其实网早就通了。
+    """
+    for port in (PORTAL_PORT, 80):
+        s = socket.socket()
+        s.settimeout(timeout)
+        try:
+            s.connect((PORTAL_HOST, port))
+            return True
+        except Exception:
+            pass
+        finally:
+            s.close()
+    return False
 
 
-def wait_for_portal(max_wait: int = PORTAL_WAIT, interval: float = 0.8) -> bool:
+def wait_for_portal(max_wait: int = PORTAL_WAIT, interval: float = 0.8,
+                    expect_ssid: str = None) -> bool:
     """轮询等待接入校园网。
 
     切 Wi-Fi 期间会短暂断网，所以这段逻辑必须完全跑在本地、不依赖任何云端连接，
     结果只写本地日志，等用户恢复网络后再复盘。
     轮询间隔取 0.8 秒：DHCP 一拿到地址就能立刻往下走，实测比 2 秒快 1 秒以上。
+
+    expect_ssid 用来防"被系统自动切回去"：手机热点就在旁边、信号比校园网强时，
+    Windows 有可能在关联校园网之后又自己切回热点。那种情况下门户永远等不到，
+    傻等 40 秒只会得到一个错的结论。一旦发现 Wi-Fi 不是目标了就直接返回。
     """
     deadline = time.time() + max_wait
+    last_report = 0.0
     while time.time() < deadline:
+        if expect_ssid:
+            now = get_current_ssid()
+            if now and now != expect_ssid:
+                log("等门户期间 Wi-Fi 被切到 %s（目标 %s），提前结束等待"
+                    % (now, expect_ssid))
+                return False
         if probe_portal():
             return True
+        waited = max_wait - (deadline - time.time())
+        if waited - last_report >= 5.0:
+            last_report = waited
+            log("仍在等认证服务器，已等 %.0f 秒（当前 Wi-Fi=%s）"
+                % (waited, get_current_ssid() or "未连接"))
         time.sleep(interval)
     return False
 
 
 def get_local_ip() -> str:
-    """获取本机在校园网中的出口 IP（即认证服务器看到的源地址）。"""
+    """获取本机在校园网中的出口 IP（即认证服务器看到的源地址）。
+
+    用 UDP connect 只是查路由表，不真的发包。但它是**按当前路由表**给答案的：
+    路由表里还残留着热点/有线网络的默认路由时，这里会返回那张网卡的地址，
+    而这个值会被当成 wlan_user_ip 提交给门户 —— 服务器按错误的 IP 记账，
+    结果要么"账号或密码错误"、要么"认证成功但实际没通"。
+    所以明显无效的地址一律返回空串，由调用方拦下来，不要拿去提交。
+    """
+    ip = ""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect((PORTAL_HOST, 80))
-        return s.getsockname()[0]
+        s.connect((PORTAL_HOST, PORTAL_PORT))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = ""
     finally:
         s.close()
+    if not ip or ip == "0.0.0.0" or ip.startswith("169.254."):
+        return ""
+    return ip
 
 
-def request_login(account: str, password: str, isp: str) -> str:
+def request_login(account: str, password: str, isp: str, ip: str = None) -> str:
+    """提交认证。ip 由调用方传入（已经校验过），不传就现取一次。"""
     params = {
         "callback": "dr%d" % random.randint(1000, 9999),
         "login_method": "1",
         "user_account": account + isp,
         "user_password": password,
-        "wlan_user_ip": get_local_ip(),
+        "wlan_user_ip": ip or get_local_ip(),
         "wlan_user_ipv6": "",
         "wlan_user_mac": "000000000000",
         "wlan_ac_ip": "",
@@ -1983,8 +2055,9 @@ def _run() -> int:
         ui_set("正在检测网络", "已经在校园网里，正在确认网络状态")
         if not probe_portal():
             ui_set("正在等待网络就绪", "已连上校园网，正在获取 IP 地址")
-            if not wait_for_portal(PORTAL_WAIT):
-                log("已在校园网，但 %d 秒内认证服务器不可达" % PORTAL_WAIT)
+            if not wait_for_portal(PORTAL_WAIT, expect_ssid=origin):
+                log("已在校园网 %s，但 %d 秒内认证服务器不可达（当前=%s）"
+                    % (origin, PORTAL_WAIT, get_current_ssid() or "未连接"))
                 ui_finish("网络还没就绪",
                           "连着校园网，但暂时上不了网\n过一会儿再点我一次", ok=False)
                 return 3
@@ -2037,21 +2110,68 @@ def _run() -> int:
                           ok=False)
             return 3
 
-        ui_set("正在等待网络就绪", "已连上 %s，正在获取 IP 地址" % target)
-        if not wait_for_portal(PORTAL_WAIT):
-            log("连上校园网后 %d 秒内认证服务器仍不可达，切回 %s"
-                % (PORTAL_WAIT, origin or "(无)"))
-            if origin:
-                connect_wifi(origin)
-            ui_finish("校园网连不上",
-                      "连上 Wi-Fi 了，但一直上不了网\n已切回原来的网络", ok=False)
-            return 3
+        ui_set("正在等待网络就绪",
+               "已连上 %s，正在等它分配 IP（最多 %d 秒）" % (target, PORTAL_WAIT))
+        ready = wait_for_portal(PORTAL_WAIT, expect_ssid=target)
+
+        if not ready:
+            now = get_current_ssid()
+            log("等不到认证服务器：目标=%s 当前=%s 本机IP=%s"
+                % (target, now or "(未连接)", get_local_ip() or "(无)"))
+
+            if now and now != target:
+                # 被系统自动切回别的网络了。热点信号通常比校园网强，
+                # Windows 会以"网络更优"为由自己切回去 —— 这时再抢一次。
+                log("Wi-Fi 被切到 %s，再切回 %s 重试一次" % (now, target))
+                ui_set("正在重新连接校园网",
+                       "系统自己切回了 %s\n正在再切一次 %s" % (now, target))
+                if connect_wifi(target):
+                    ready = wait_for_portal(PORTAL_WAIT, expect_ssid=target)
+                    if ready:
+                        log("第二次切换成功，继续认证")
+
+            if not ready:
+                if origin:
+                    connect_wifi(origin)
+                    back = "Wi-Fi 已切回 %s" % origin
+                else:
+                    back = ""
+                now2 = get_current_ssid()
+                if now2 == target:
+                    msg = ("连着 %s，但这台电脑一直拿不到能用的地址\n"
+                           "（等满 %d 秒，认证服务器始终访问不到）\n\n"
+                           "下一步：在右下角 Wi-Fi 里断开再重连一次；\n"
+                           "还不行就走近一点再点我" % (target, PORTAL_WAIT))
+                else:
+                    msg = ("切到 %s 之后又被系统切到了 %s\n"
+                           "多半是手机热点就在旁边、信号比校园网强\n\n"
+                           "下一步：先把手机热点关掉（或在 Wi-Fi 列表里断开它），\n"
+                           "再点我一次" % (target, now2 or "别的网络"))
+                ui_finish("校园网没连上", msg + (("\n\n" + back) if back else ""),
+                          ok=False)
+                return 3
 
     # ③ 到这里才允许提交账号密码。
     # **这道闸不能省**：手机热点借校园网出口时，认证服务器同样"可达"，
     # 但服务器看到的源 IP 不对，会返回"账号或密码错误"这种误导性结果
     # （2026-10-08 实测踩到：人还在热点上，服务器却说密码错）。
-    log("认证服务器可达，出口 IP=%s" % get_local_ip())
+    #
+    # IP 拿不到时不要硬提交：wlan_user_ip 提交空串或 169.254.x.x，
+    # 服务器只会回一句让人摸不着头脑的失败。
+    exit_ip = get_local_ip()
+    if not exit_ip:
+        log("拿不到有效出口 IP（可能 DHCP 还没完成），等 4 秒再看")
+        ui_set("正在获取 IP 地址", "Wi-Fi 连上了，还在等这台电脑分到地址")
+        time.sleep(4.0)
+        exit_ip = get_local_ip()
+    if not exit_ip:
+        log("仍然拿不到有效出口 IP，不再提交认证")
+        ui_finish("还没分到 IP 地址",
+                  "Wi-Fi 连上了，但这台电脑一直没拿到校园网的地址\n\n"
+                  "下一步：等 10 秒再点我一次；\n"
+                  "连着好几次都这样，就在 Wi-Fi 里断开重连一次", ok=False)
+        return 3
+    log("认证服务器可达，出口 IP=%s" % exit_ip)
 
     # 让网络"稳一下"再提交：刚切换完 Wi-Fi 时，路由/ARP/门户会话都还没建立，
     # 太早提交容易被服务器当成异常会话（2026-10-23 手机端实测过）。
@@ -2086,7 +2206,10 @@ def _run() -> int:
 
         t0 = time.time()
         try:
-            raw = request_login(cfg["account"], cfg["password"], cfg.get("isp", "@telecom"))
+            # 每轮都重新取一次出口 IP：重试之间网络可能自己换过路由
+            cur_ip = get_local_ip() or exit_ip
+            raw = request_login(cfg["account"], cfg["password"],
+                                cfg.get("isp", "@telecom"), cur_ip)
         except socket.timeout:
             cost = time.time() - t0
             log("请求超时（%.1fs），认证服务器无响应" % cost)

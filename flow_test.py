@@ -163,6 +163,42 @@ rc, calls = scenario("连上却没网", ssid="手机热点", probe=False, switch
 OK &= check("返回 3", rc == 3)
 OK &= check("没有提交认证", "★提交账号密码" not in calls)
 OK &= check("切回了原网络", "切到:手机热点" in calls)
+# 2026-11-28 加：发现 Wi-Fi 被系统切回热点时，会再抢一次才放弃
+OK &= check("被切回后自动再连一次校园网",
+            calls.count("切到:%s" % C.WIFI_SSID) == 2)
+
+print()
+print("### E2 切过去了、Wi-Fi 也稳在校园网，但一直拿不到 IP → 不提交认证")
+reset()
+C.ui_open = lambda *a, **k: None
+C.ui_set = lambda *a, **k: None
+C.ui_finish = lambda *a, **k: None
+C.ui_wait = lambda *a, **k: None
+
+_ST = {"ssid": "手机热点"}
+C.get_current_ssid = lambda *a, **k: _ST["ssid"]
+C.probe_portal = lambda *a, **k: False
+C.scan_networks = lambda *a, **k: [C.WIFI_SSID]
+C.wait_for_portal = lambda *a, **k: (CALLS.append("等门户"), False)[1]
+C.request_login = lambda *a, **k: (CALLS.append("★提交账号密码"), SUCC)[1]
+
+
+def _connect_marks(s, *a, **k):
+    CALLS.append("切到:%s" % s)
+    _ST["ssid"] = s          # 切完就真的停在目标上，模拟"连上了但 DHCP 没给地址"
+    return True
+
+
+C.connect_wifi = _connect_marks
+t0 = time.time()
+rc = C._run()
+print("  返回码 = %d   耗时 %.2f s" % (rc, time.time() - t0))
+print("  动作序列: %s" % " → ".join(CALLS))
+OK &= check("返回 3", rc == 3)
+OK &= check("★一直没分到地址就不提交认证（关键）", "★提交账号密码" not in CALLS)
+OK &= check("只切了一次校园网，不无限重试",
+            CALLS.count("切到:%s" % C.WIFI_SSID) == 1)
+OK &= check("把原网络还给了用户", "切到:手机热点" in CALLS)
 
 print()
 print("### F 服务器说密码错 → 返回 1")
