@@ -53,7 +53,7 @@ C.load_config = lambda: {"account": "0000000000",
 REAL = {n: getattr(C, n) for n in
         ("probe_portal", "get_current_ssid", "connect_wifi", "wait_for_portal",
          "scan_networks", "request_login", "ui_open", "ui_set", "ui_finish",
-         "ui_wait")}
+         "ui_wait", "wlan_radio_state")}
 CALLS = []
 
 
@@ -70,14 +70,18 @@ def reset():
         pass
 
 
-def scenario(name, *, ssid, probe, switch_ok, scan_list, ready, resp):
+def scenario(name, *, ssid, probe, switch_ok, scan_list, ready, resp, radio="on"):
     reset()
     # 界面全部空转：测试只关心逻辑
     C.ui_open = lambda *a, **k: None
     C.ui_set = lambda *a, **k: None
     C.ui_finish = lambda *a, **k: None
     C.ui_wait = lambda *a, **k: None
-
+    try:
+        C._ui["closed"].clear()      # 假装面板是开着的，别让等待循环以为已被点掉
+    except Exception:
+        pass
+    C.wlan_radio_state = lambda *a, **k: (CALLS.append("看Wi-Fi开关"), radio)[1]
     C.get_current_ssid = lambda *a, **k: (CALLS.append("看当前SSID"), ssid)[1]
     C.probe_portal = lambda *a, **k: (CALLS.append("探门户"), probe)[1]
     C.connect_wifi = lambda s, *a, **k: (
@@ -271,6 +275,25 @@ print()
 print("### I 一个包都没发出去（全部为打桩）")
 reset()
 print("  ✓ 打桩已还原")
+
+print()
+print("### J Wi-Fi 开关关着 → 直接提示，不去瞎扫网络")
+_old_wait = C.WIFI_ON_WAIT
+C.WIFI_ON_WAIT = 0.0                 # 测试里别真等 40 秒
+rc, calls = scenario("Wi-Fi没打开", ssid=None, probe=False, switch_ok=True,
+                     scan_list=[], ready=True, resp=SUCC, radio="off")
+C.WIFI_ON_WAIT = _old_wait
+OK &= check("返回 4", rc == 4)
+OK &= check("★没有去扫描周边（关键：不再假装在找校园网）",
+            not any("扫描周边" in c for c in calls))
+OK &= check("没有提交认证", "★提交账号密码" not in calls)
+
+print()
+print("### J2 无线网卡被禁用 / 没有无线网卡 → 提示网卡不可用")
+rc, calls = scenario("无线网卡不可用", ssid=None, probe=False, switch_ok=True,
+                     scan_list=[], ready=True, resp=SUCC, radio="absent")
+OK &= check("返回 4", rc == 4)
+OK &= check("没有去扫描周边", not any("扫描周边" in c for c in calls))
 print()
 print("===== 总结论: %s =====" % ("全部通过" if OK else "★有失败项"))
 

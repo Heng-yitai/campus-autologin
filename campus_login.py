@@ -1233,6 +1233,96 @@ def _interface_guid(wlan, handle):
     return lst.InterfaceInfo[0].InterfaceGuid, plist
 
 
+# ---------------- 无线开关（电波）状态 ----------------
+# Wi-Fi 总开关关掉、或者开了飞行模式时，网卡其实还在系统里，
+# netsh 也不报错，只是**任何扫描的结果都是空**。
+# 这时候照着老流程往下走，只会得到"周围没搜到校园网"——
+# 把"开关没开"说成"人不在校内"，明显是误导（2026-11-29 用户反馈）。
+DOT11_RADIO_STATE_OFF = 2          # wlanapi.h: unknown=0, on=1, off=2
+# （本机 Wi-Fi 正常连接时各 PHY 读到的 software=1，正好是 on；
+#   一开始误按旧头文件的 3/4 写过，2026-11-29 对照官方枚举改回。）
+WIFI_ON_WAIT = 40.0                # 发现开关关着时，等她打开的最长秒数
+
+
+class _WLAN_PHY_RADIO_STATE(ctypes.Structure):
+    _fields_ = [("dwPhyIndex", wintypes.DWORD),
+                ("dot11SoftwareRadioState", ctypes.c_int),
+                ("dot11HardwareRadioState", ctypes.c_int)]
+
+
+class _WLAN_RADIO_STATE(ctypes.Structure):
+    _fields_ = [("dwNumberOfPhys", wintypes.DWORD),
+                ("PhyRadioState", _WLAN_PHY_RADIO_STATE * 64)]
+
+
+def wlan_radio_state():
+    """无线网卡的电波开关开没开 → "on" / "off" / "absent" / None。
+
+    "off"    = Wi-Fi 开关关着（或飞行模式），扫不出任何网络；
+    "absent" = 系统里一个无线接口都没有，网卡被禁用了或根本没装；
+    None     = 查不到（老系统 / 接口异常），调用方按"不确定"处理，不要拦。
+    """
+    try:
+        wlan = _wlan_lib()
+        wlan.WlanQueryInterface.restype = wintypes.DWORD
+        wlan.WlanQueryInterface.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_GUID), ctypes.c_int,
+            ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int)]
+    except Exception as e:
+        log("无线电检测: 加载 wlanapi 失败 %r" % (e,))
+        return None
+
+    negotiated = wintypes.DWORD()
+    handle = wintypes.HANDLE()
+    try:
+        if wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated),
+                               ctypes.byref(handle)) != 0:
+            return None
+    except Exception:
+        return None
+
+    try:
+        guid, plist = _interface_guid(wlan, handle)
+        if not plist:
+            return "absent"
+        try:
+            size = wintypes.DWORD()
+            data = ctypes.c_void_p()
+            vtype = ctypes.c_int()
+            rc = wlan.WlanQueryInterface(handle, ctypes.byref(guid), 4, None,
+                                         ctypes.byref(size), ctypes.byref(data),
+                                         ctypes.byref(vtype))
+            if rc != 0 or not data:
+                log("无线电检测: 查询失败 rc=%d" % rc)
+                return None
+            try:
+                st = ctypes.cast(data,
+                                 ctypes.POINTER(_WLAN_RADIO_STATE)).contents
+                for i in range(min(int(st.dwNumberOfPhys), 64)):
+                    phy = st.PhyRadioState[i]
+                    if (phy.dot11SoftwareRadioState == DOT11_RADIO_STATE_OFF
+                            or phy.dot11HardwareRadioState == DOT11_RADIO_STATE_OFF):
+                        log("无线电关闭: phy%d software=%d hardware=%d"
+                            % (phy.dwPhyIndex,
+                               phy.dot11SoftwareRadioState,
+                               phy.dot11HardwareRadioState))
+                        return "off"
+                return "on"
+            finally:
+                wlan.WlanFreeMemory(data)
+        finally:
+            wlan.WlanFreeMemory(plist)
+    except Exception as e:
+        log("无线电检测异常: %r" % (e,))
+        return None
+    finally:
+        try:
+            wlan.WlanCloseHandle(handle, None)
+        except Exception:
+            pass
+
+
 def wlan_scan_target(ssid: str, wait: float = 4.0):
     """对指定 SSID 做一次**点名扫描**，并等它真的出现在可用网络列表里。
 
@@ -2064,6 +2154,48 @@ def _run() -> int:
 
     origin = get_current_ssid()
 
+    # Wi-Fi 总开关关着的时候，网卡还在、netsh 也不报错，但扫描结果永远是空。
+    # 老流程会一路走到「周围没搜到校园网」，把"开关没开"说成"人不在校内"，
+    # 完全误导（2026-11-29 用户反馈）。所以先看开关，再看网络。
+    # 只在确实上不了网时才拦：插着网线（门户可达）就照常往下走。
+    if not is_campus_ssid(origin):
+        radio = wlan_radio_state()
+        if radio in ("off", "absent") and not probe_portal():
+            if radio == "absent":
+                log("系统里没有可用的无线接口（Wi-Fi 开关未开 / 网卡被禁用）")
+                ui_finish("找不到无线网卡",
+                          "系统里现在没有可用的无线网卡\n\n"
+                          "两种可能，挨个试：\n"
+                          "① Wi-Fi 开关没打开 —— 右下角网络图标里打开 Wi-Fi\n"
+                          "② 网卡被禁用了 —— 右键开始菜单 → 设备管理器 → "
+                          "网络适配器，找到 WLAN 那一项右键启用\n\n"
+                          "弄好之后再点我一次", ok=False)
+                return 4
+
+            log("Wi-Fi 开关关着，先等她打开（最多 %.0f 秒）" % WIFI_ON_WAIT)
+            ui_set("Wi-Fi 没打开",
+                   "电脑的 Wi-Fi 开关是关着的\n"
+                   "打开 Wi-Fi 后我会自动继续（最多等 %.0f 秒）" % WIFI_ON_WAIT)
+            deadline = time.time() + WIFI_ON_WAIT
+            while time.time() < deadline:
+                # 她要是直接把面板点掉，就别在后台空等满 40 秒
+                if _ui.get("closed") and _ui["closed"].is_set():
+                    log("面板已关闭，停止等待 Wi-Fi")
+                    return 4
+                time.sleep(1.5)
+                if wlan_radio_state() != "off":
+                    break
+            else:
+                log("等了 %.0f 秒，Wi-Fi 仍未打开，结束本次" % WIFI_ON_WAIT)
+                ui_finish("Wi-Fi 没打开",
+                          "电脑的 Wi-Fi 开关还是关着的\n\n"
+                          "先把 Wi-Fi 打开，再点我一次\n"
+                          "（右下角网络图标 → 打开 Wi-Fi；"
+                          "笔记本也可以按 Fn 上的飞行模式键）", ok=False)
+                return 4
+            log("Wi-Fi 已打开，继续")
+            origin = get_current_ssid()
+
     if is_campus_ssid(origin):
         # ① 已经在校园网里 —— 直接确认网络就绪，然后认证
         log("已经连着校园网 %s" % origin)
@@ -2092,7 +2224,8 @@ def _run() -> int:
                    "、".join(visible) if visible else "(扫不到任何网络)"))
             ui_finish("没搜到校园网",
                       "周围没搜到校园网\n（%s 都不在附近）\n\n"
-                      "先确认人在校内，再点我一次" % "、".join(CAMPUS_SSIDS), ok=False)
+                      "先确认 Wi-Fi 是打开的、人也在校内，再点我一次"
+                      % "、".join(CAMPUS_SSIDS), ok=False)
             return 3
 
         log("当前 Wi-Fi=%s，附近校园网是 %s，准备切换"
