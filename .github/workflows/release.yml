@@ -96,10 +96,13 @@ jobs:
               --latest
           fi
 
-          # 传附件：exe + 校验和
+          # 传附件：exe + 校验和 + 改学校的入口脚本
+          # Setup-School.cmd 必须跟 exe 一起发 —— 别的学校的同学靠它改配置，
+          # 单独给 exe 的话他们不知道从哪下手
           gh release upload "$TAG" \
             "dist/CampusAutologin.exe" \
             "dist/CampusAutologin.exe.sha256" \
+            "Setup-School.cmd" \
             --clobber
 
           echo "---- 结果 ----"

@@ -1,0 +1,9 @@
+{
+  "name": "某某大学",
+  "portal_host": "10.10.10.1",
+  "portal_port": 801,
+  "login_path": "/eportal/portal/login",
+  "logout_path": "/eportal/portal/logout",
+  "ssids": ["XXU-WiFi", "XXU-Library"],
+  "js_version": "4.2"
+}

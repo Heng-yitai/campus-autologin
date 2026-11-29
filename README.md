@@ -59,6 +59,9 @@ Dr.COM 认证的校园网有个烦人的循环：**连上 Wi-Fi → 打开浏览
 到 [Releases](https://github.com/Heng-yitai/campus-autologin/releases/latest) 下
 `CampusAutologin.exe`，单文件，放桌面双击就能用。
 
+**不是阜阳理工的**，把 `Setup-School.cmd` 也下下来，和 exe 放进同一个文件夹，
+双击它改一次就行。详见 [适配别的学校](docs/适配别的学校.md)。
+
 国内访问 GitHub 慢的话，在链接前面加上加速站域名：
 
 ```
@@ -240,28 +243,46 @@ CAMPUS_SSIDS = ("6#SS-WiFi", "FYLG-WIFI")
 
 ## 适配自己的学校
 
-工具默认按作者的学校配置。换学校只需要改 `campus_login.py` 顶部这几行：
+默认按作者的学校配好：门户 `192.168.0.252:801`，Wi-Fi 叫 `6#SS-WiFi` / `FYLG-WIFI`。
+
+**不用改代码也能换学校。** 下 exe 的时候把 `Setup-School.cmd` 一起下下来，
+和 exe 放同一个文件夹，双击它，按提示答三个问题——它会把配置写进同目录的
+`school.json`，以后双击 exe 直接生效。
+
+不想跑向导的话，自己建一个 `school.json` 也行，只写要改的项：
+
+```json
+{
+  "portal_host": "10.10.10.1",
+  "portal_port": 801,
+  "ssids": ["XXU-WiFi", "XXU-Library"]
+}
+```
+
+改源码的话，对应的是 `campus_login.py` 顶部的 `SCHOOL_DEFAULTS`：
 
 | 常量 | 含义 | 怎么找 |
 |---|---|---|
-| `PORTAL_HOST` | 认证服务器地址 | 连上校园网后随便打开一个网页，看被跳到哪个 IP |
-| `PORTAL_PORT` | 认证端口（常见 801 / 8080） | 同上，看 URL 里的端口 |
-| `LOGIN_PATH` | 登录接口路径 | Dr.COM 常见 `/eportal/portal/login` |
-| `CAMPUS_SSIDS` | 校园网 Wi-Fi 名称，可写多个 | 手机 Wi-Fi 列表里看到的那个 |
+| `portal_host` | 认证服务器地址 | 连上校园网后随便打开一个网页，看被跳到哪个 IP |
+| `portal_port` | 认证端口（常见 801 / 8080 / 80） | 同上，看 URL 里的端口 |
+| `login_path` | 登录接口路径 | Dr.COM 常见 `/eportal/portal/login` |
+| `ssids` | 校园网 Wi-Fi 名称，可写多个 | 手机 Wi-Fi 列表里看到的那个 |
 
-```python
-PORTAL_HOST = "192.168.0.252"          # 认证服务器
-PORTAL_PORT = 801                      # 认证接口端口
-LOGIN_PATH = "/eportal/portal/login"   # 登录接口
-CAMPUS_SSIDS = ("你的校园网", "另一个楼的名字")
+运营商后缀在录入账号时选（`@telecom` / `@cmcc` / `@unicom` / 不加）。
+
+想让它自己找门户，命令行跑：
+
+```bash
+CampusAutologin.exe --detect          # 只探测，不改配置
+CampusAutologin.exe --setup-school    # 交互式设置
 ```
 
-运营商后缀在 `setup_credentials.py` 里选（`@telecom` / `@cmcc` / `@unicom`）。
+**详细步骤、找不到门户怎么办、登不上的报错对照，都在
+[docs/适配别的学校.md](docs/适配别的学校.md)。**
 
-> **怎么确认自己的门户是哪一版？**
-> 连上校园网，浏览器访问 `http://门户IP:端口/eportal/portal/login`。
-> 返回 `jsonpReturn({"result":0,...})` 就是本文支持的老版接口。
-> 如果返回 404「系统发生错误」，那你的门户可能是新版 `InterFace.do` 接口（本文未适配）。
+> 一个实测细节：宿舍和教学楼可能根本不同网段（宿舍 192.168.0.x、教学楼
+> 172.16.211.x），但门户地址跨网段照样可达。所以探测会先试当前配置里的地址，
+> 再试网关附近，不是只按网关扫。
 
 ---
 
@@ -425,6 +446,7 @@ campus-autologin/
 ├── campus_login.py           主程序：网络判断、切 Wi-Fi、认证、自绘面板（约 2200 行）
 ├── net_guard.py              守护进程：每 60 秒体检，断了自动修
 ├── setup_credentials.py      录入账号密码（DPAPI 加密）
+├── Setup-School.cmd          改学校配置的入口（调 exe --setup-school）
 ├── flow_test.py              13 个场景的流程测试（全打桩，不联网）
 ├── run_login.vbs             静默启动器（不弹黑框）
 ├── run_guard.vbs             守护进程启动器
@@ -436,6 +458,8 @@ campus-autologin/
 ├── .github/workflows/        CI：Windows 上跑 13 个场景的测试；推 v* 标签自动打包发 Release
 ├── docs/
 │   ├── 使用说明.md            详细使用文档
+│   ├── 适配别的学校.md         换学校：向导、school.json、找门户地址
+│   ├── 发版流程.md            发版步骤与文案规矩
 │   └── screenshots/          界面截图
 └── android/                  安卓版（见 android/README.md）
     ├── AndroidManifest.xml

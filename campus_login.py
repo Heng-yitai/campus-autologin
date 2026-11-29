@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
 # --------------------------------------------------------------------------
@@ -46,11 +47,91 @@ LOG_FILE = os.path.join(APP_DIR, "login.log")
 GUARD_PAUSE_FILE = os.path.join(APP_DIR, "guard_pause.dat")
 GUARD_PAUSE_SECONDS = 30 * 60
 
-PORTAL_HOST = "192.168.0.252"          # 认证服务器
-PORTAL_PORT = 801                      # 认证接口端口
-LOGIN_PATH = "/eportal/portal/login"   # 登录接口
-LOGOUT_PATH = "/eportal/portal/logout" # 注销接口（按 IP 注销，固定凭据 drcom/123）
-JS_VERSION = "4.2"
+# --------------------------------------------------------------------------
+# 学校配置 —— 整份程序里唯一跟具体学校绑定的地方
+# --------------------------------------------------------------------------
+# 别的学校要用，有两条路：
+#   1. 装了 Python、改源码的：直接改下面 SCHOOL_DEFAULTS 再跑；
+#   2. 只下了 exe 的：在同目录放一个 school.json，覆盖其中任意几项即可，
+#      不用重新打包、不用装 Python。程序自带的向导（exe --setup-school）
+#      会边问边探测，帮你把这份文件生成出来。
+# 只写你关心的字段，没写的沿用默认值。字段说明见 docs/适配别的学校.md。
+SCHOOL_DEFAULTS = {
+    "name": "阜阳理工学院",
+    "portal_host": "192.168.0.252",          # 认证服务器
+    "portal_port": 801,                      # 认证接口端口
+    "login_path": "/eportal/portal/login",   # 登录接口
+    "logout_path": "/eportal/portal/logout",  # 注销接口（按 IP 注销，凭据 drcom/123）
+    "ssids": ["6#SS-WiFi", "FYLG-WIFI"],     # 校园网 Wi-Fi 名，可写多个
+    "js_version": "4.2",
+}
+
+SCHOOL_FILE = os.path.join(APP_DIR, "school.json")
+
+
+def load_school_profile():
+    """读 school.json → (配置字典, 警告文字或 None)。
+
+    没有文件、读不动、格式不对，一律退回默认值：配置坏了不该让程序起不来。
+    这份文件里没有密码，不用加密 —— 门户地址和 Wi-Fi 名本来就是公开的。
+    """
+    profile = dict(SCHOOL_DEFAULTS)
+    try:
+        with open(SCHOOL_FILE, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return profile, None
+    except Exception as e:
+        return profile, "school.json 读不了（%s），先按默认配置走" % e
+    if not isinstance(raw, dict):
+        return profile, "school.json 格式不对（最外层应该是 {...}），先按默认配置走"
+
+    def take(key, conv, valid):
+        if key not in raw:
+            return
+        try:
+            val = conv(raw[key])
+        except Exception:
+            return
+        if valid(val):
+            profile[key] = val
+
+    take("name", str, lambda v: bool(v.strip()))
+    take("portal_host", str, lambda v: bool(v.strip()) and " " not in v)
+    take("portal_port", int, lambda v: 0 < v < 65536)
+    take("login_path", str, lambda v: v.startswith("/"))
+    take("logout_path", str, lambda v: v.startswith("/"))
+    take("js_version", str, lambda v: bool(v.strip()))
+
+    if isinstance(raw.get("ssids"), list):
+        cleaned = [str(s).strip() for s in raw["ssids"] if str(s).strip()]
+        if cleaned:
+            profile["ssids"] = cleaned
+
+    return profile, None
+
+
+SCHOOL, _SCHOOL_WARN = load_school_profile()
+
+
+def save_school_profile(fields: dict) -> dict:
+    """把 fields 合并进当前配置并写 school.json。返回合并后的完整配置。
+
+    只覆盖传进来的键，其余保持原样 —— 用户可能手写过别的字段。
+    """
+    merged = dict(SCHOOL)
+    merged.update(fields)
+    with open(SCHOOL_FILE, "w", encoding="utf-8") as f:
+        json.dump(merged, f, ensure_ascii=False, indent=2)
+    return merged
+
+PORTAL_HOST = SCHOOL["portal_host"]
+PORTAL_PORT = SCHOOL["portal_port"]
+LOGIN_PATH = SCHOOL["login_path"]
+LOGOUT_PATH = SCHOOL["logout_path"]
+JS_VERSION = SCHOOL["js_version"]
+CAMPUS_SSIDS = tuple(SCHOOL["ssids"])
+WIFI_SSID = CAMPUS_SSIDS[0]   # 兼容旧代码与文档里的默认名
 # 门户偶尔很慢：2026-09-18 实测单次请求耗到 10.6 秒才算完，
 # 原来 6 秒会把它当成"没响应"，反而误判成故障。
 TIMEOUT = 12                           # 秒
@@ -183,6 +264,341 @@ def console_setup() -> bool:
             k32.FreeConsole()
         except Exception:
             pass
+    return ok
+
+
+# --------------------------------------------------------------------------
+# 换学校：自动猜认证服务器 + 生成 school.json
+# --------------------------------------------------------------------------
+# 为什么要有这段：别人从 Release 下载的是 exe，改不了源码。
+# 让他去"找门户 IP 填进配置"又太难 —— 大部分同学不知道该填什么。
+# 所以这里做两件事：先替他猜（Dr.COM 的门户基本都在网关或同网段固定尾号上），
+# 猜到了写成 school.json，下次直接按这个走。
+
+# Dr.COM 不同版本首页长得不一样，但线索都落在这几个词上
+_EPORTAL_HINTS = ("eportal", "dr.com", "drcom", "jsonpreturn",
+                  "校园网", "认证", "上网登录")
+
+# 门户常见的几个端口。801 最典型，8080 次之，80 是早期部署。
+_PORTAL_PORTS = (801, 8080, 80)
+
+# 同网段里门户爱用的尾号：252 是 Dr.COM 手册里的默认值，1/254 是网关位
+_PORTAL_TAILS = ("252", "1", "254", "2")
+
+
+def _default_gateways():
+    """读默认网关，可能有多个（有线 + 无线同时连着时）。
+
+    `route print 0.0.0.0` 只列默认路由，比 `ipconfig` 好解析：
+    中英文系统里这一行的前三列永远是 0.0.0.0 / 0.0.0.0 / 网关 IP。
+    """
+    try:
+        raw = subprocess.run(["route", "print", "0.0.0.0"],
+                             capture_output=True, timeout=8).stdout
+    except Exception:
+        return []
+
+    for enc in ("gbk", "utf-8"):
+        try:
+            out = raw.decode(enc)
+            break
+        except Exception:
+            out = ""
+    else:
+        return []
+
+    gateways = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] != "0.0.0.0" or parts[1] != "0.0.0.0":
+            continue
+        ip = parts[2]
+        if ip.count(".") != 3 or ip in gateways or ip == "0.0.0.0":
+            continue
+        if all(p.isdigit() for p in ip.split(".")):
+            gateways.append(ip)
+    return gateways
+
+
+def _tcp_alive(host, port, timeout=1.0):
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def _looks_like_eportal(host, port, timeout=2.0):
+    """TCP 通了之后再确认它真是门户，而不是别的服务。
+
+    只读一个页面，不带任何账号信息。返回 True / False / None（说不准）。
+    """
+    said_something = False
+    for path in ("/eportal/portal/login", "/"):
+        url = "http://%s:%d%s" % (host, port, path)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read(4096).decode("utf-8", "replace").lower()
+            said_something = True
+            if any(h in body for h in _EPORTAL_HINTS):
+                return True
+        except urllib.error.HTTPError as e:
+            # 404 / 500 也可能是门户的默认行为，错误页里同样有线索
+            said_something = True
+            try:
+                if any(h in e.read(4096).decode("utf-8", "replace").lower()
+                       for h in _EPORTAL_HINTS):
+                    return True
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return None if not said_something else False
+
+
+def discover_portals(progress=None):
+    """猜认证服务器 → [(host, port, 可信度)]，可信度 2 最高。
+
+    候选按这个顺序排：当前配置里的地址 → 网关本身 → 网关同网段常见尾号。
+    **必须把「当前配置里的地址」排在第一位**：2026-11-29 在教学楼实测发现，
+    宿舍(192.168.0.x)和教学楼(172.16.211.x)根本不同网段，
+    但门户 192.168.0.252 跨网段照样可达 —— 只按网关网段扫是找不到的。
+
+    整轮并发跑，通常 1~3 秒。
+    """
+    gateways = _default_gateways()
+    candidates = []
+
+    def add(host):
+        if host and host.count(".") == 3 and host not in candidates:
+            if all(p.isdigit() for p in host.split(".")):
+                candidates.append(host)
+
+    # ① 当前配置里的门户：同一所学校换了楼栋，这个地址通常不变
+    add(PORTAL_HOST)
+    # ② 网关本身
+    for gw in gateways:
+        add(gw)
+    # ③ 网关同网段的常见门户尾号（252 是 Dr.COM 手册的默认值）
+    for gw in gateways:
+        prefix = gw.rsplit(".", 1)[0] + "."
+        for tail in _PORTAL_TAILS:
+            add(prefix + tail)
+
+    if not candidates:
+        return []
+
+    def probe(key):
+        host, port = key
+        if progress:
+            progress(host, port)
+        if not _tcp_alive(host, port, timeout=0.9):
+            return None
+        verdict = _looks_like_eportal(host, port, timeout=1.8)
+        if verdict is True:
+            return (host, port, 2 if port == PORTAL_PORT else 1)
+        if verdict is None:
+            return (host, port, 0)          # 端口开着，但看不出是什么
+        return None
+
+    keys = [(h, p) for h in candidates for p in _PORTAL_PORTS]
+    found = []
+    try:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            for item in pool.map(probe, keys):
+                if item:
+                    found.append(item)
+    except Exception:
+        # 线程池起不来就退化成串行，慢一点但别因此什么都查不到
+        for key in keys:
+            item = probe(key)
+            if item:
+                found.append(item)
+
+    # 同分时保持上面的候选顺序：配置里的地址最先被看到
+    found.sort(key=lambda x: -x[2])
+    return found
+
+
+def _open_console(title):
+    """确保有一个可用的控制台 → (k32, 是否可用, 是否由本函数新开)。
+
+    两种场景都要照顾：
+      · exe（无控制台）：AllocConsole 开一个，用完得 FreeConsole；
+      · 源码 `python campus_login.py --setup-school`：本来就有控制台，
+        AllocConsole 会失败，这时直接用现成的，**而且不能关掉它**。
+    """
+    k32 = ctypes.windll.kernel32
+    try:
+        if k32.AllocConsole():
+            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            sys.stderr = sys.stdout
+            k32.SetConsoleTitleW(title)
+            return k32, True, True
+        if k32.GetConsoleWindow():
+            k32.SetConsoleTitleW(title)
+            return k32, True, False
+        return k32, False, False
+    except Exception:
+        return k32, False, False
+
+
+def school_setup() -> bool:
+    """交互式设置学校 → 写 school.json。返回是否写成功。
+
+    问的每一项都给了默认值，一路回车就能用；不知道门户地址就让它自己找。
+    """
+    k32, opened, owned = _open_console("校园网一键登录 —— 设置学校")
+    if not opened:
+        return False
+
+    ok = False
+    try:
+        print("=" * 54)
+        print("      设置学校")
+        print("=" * 54)
+        print()
+        print("这套程序默认按阜阳理工学院配好。如果你不是这个学校，")
+        print("在这里填一次你的就行，以后双击就不用管了。")
+        print()
+        print("当前配置：%s   门户 %s:%d"
+              % (SCHOOL["name"], PORTAL_HOST, PORTAL_PORT))
+        if os.path.exists(SCHOOL_FILE):
+            print("（来自 %s）" % SCHOOL_FILE)
+        print()
+
+        # ── Wi-Fi 名 ──────────────────────────────────────────
+        try:
+            now_ssid = get_current_ssid()      # 返回字符串或 None
+        except Exception:
+            now_ssid = None
+        print("【1】校园网的 Wi-Fi 叫什么？（多个用逗号分开）")
+        if now_ssid:
+            print("     你现在连着：%s" % now_ssid)
+        print("     默认：%s" % "、".join(CAMPUS_SSIDS))
+        raw = input("     > ").strip()
+        ssids = [s.strip() for s in raw.replace("，", ",").split(",") if s.strip()]
+        if not ssids:
+            ssids = list(CAMPUS_SSIDS)
+
+        # ── 门户地址 ──────────────────────────────────────────
+        print()
+        print("【2】认证服务器的地址（连上网后浏览器被跳到的那个 IP）")
+        print("     不知道就直接回车，我扫一下当前网络。")
+        print("     当前：%s" % PORTAL_HOST)
+        host = input("     > ").strip()
+        port = PORTAL_PORT
+
+        if not host:
+            print()
+            print("     正在找……（网关和同网段的几个常见地址，最多十几秒）")
+            hits = discover_portals()
+            if not hits:
+                print("     没找到。可能是现在没连校园网，")
+                print("     也可能你们学校的门户不在网关网段。")
+                print("     先连上校园网，或者问一下同学/网管这个 IP，再回来填。")
+                print()
+                host = input("     手动输入门户 IP（留空则放弃）： ").strip()
+                if not host:
+                    print("\n已取消，没有改动任何配置。")
+                    input("\n按回车关闭...")
+                    return False
+            else:
+                print()
+                print("     找到这些：")
+                for i, (h, p, rank) in enumerate(hits[:8], 1):
+                    if rank == 2 and i == 1:
+                        tag = "   ← 最像"
+                    elif rank == 0:
+                        tag = "   （端口开着，看不出是不是）"
+                    else:
+                        tag = ""
+                    print("       %d) %s:%d%s" % (i, h, p, tag))
+                print("       0) 都不对，我手动填")
+                pick = input("\n     选哪个 [1]： ").strip() or "1"
+                if pick.isdigit() and int(pick) == 0:
+                    host = input("     门户 IP： ").strip()
+                    p2 = input("     端口 [801]： ").strip()
+                    port = int(p2) if p2.isdigit() else 801
+                elif pick.isdigit() and 0 < int(pick) <= len(hits):
+                    host, port, _ = hits[int(pick) - 1]
+                else:
+                    host, port, _ = hits[0]
+        else:
+            # 手填的：顺手把 "ip:端口" 或 "http://ip" 这种写法拆开
+            host = host.replace("http://", "").replace("https://", "")
+            host = host.strip().strip("/")
+            if ":" in host:
+                left, _, right = host.partition(":")
+                if right.isdigit():
+                    host, port = left, int(right)
+                else:
+                    host = left
+            elif not host.replace(".", "").isdigit():
+                # 填的是域名，端口还是问一句
+                p4 = input("     端口（回车用 %d）：" % PORTAL_PORT).strip()
+                if p4.isdigit():
+                    port = int(p4)
+            else:
+                p4 = input("     端口（回车用 %d）：" % PORTAL_PORT).strip()
+                if p4.isdigit():
+                    port = int(p4)
+
+        if not host:
+            print("\n没有拿到门户地址，已取消。")
+            input("\n按回车关闭...")
+            return False
+
+        # ── 确认并写盘 ────────────────────────────────────────
+        print()
+        print("【3】确认一下")
+        print("     Wi-Fi    ：%s" % "、".join(ssids))
+        print("     门户     ：%s:%d" % (host, port))
+        print("     登录接口 ：%s" % LOGIN_PATH)
+        print()
+        if input("     就这样，写入配置？[Y/n] ").strip().lower() in ("n", "no"):
+            print("\n已取消，没有改动任何配置。")
+            input("\n按回车关闭...")
+            return False
+
+        # 保留 school.json 里其他字段，只覆盖这几项
+        save_school_profile({
+            "name": SCHOOL.get("name") or "我的学校",
+            "portal_host": host,
+            "portal_port": port,
+            "ssids": ssids,
+        })
+
+        print()
+        print("已写入：%s" % SCHOOL_FILE)
+        print("下次双击就按这份配置走。")
+        if _tcp_alive(host, port, timeout=2.0):
+            print("连通性：%s:%d 通" % (host, port))
+        else:
+            print("连通性：现在连不上 %s:%d —— 此刻不在校园网里的话，这是正常的。"
+                  % (host, port))
+        ok = True
+        input("\n按回车关闭...")
+    except (EOFError, KeyboardInterrupt):
+        print("\n已中断，没有改动任何配置。")
+    except Exception as e:
+        print("\n出错了：%r" % (e,))
+        try:
+            input("按回车关闭...")
+        except Exception:
+            pass
+    finally:
+        if owned:                  # 只关自己开的那个，别把用户的控制台关掉
+            try:
+                k32.FreeConsole()
+            except Exception:
+                pass
     return ok
 
 
@@ -998,11 +1414,9 @@ def log(text: str) -> None:
 # 于是出现"面板说已连上、最后却报连不上"。这里放宽到 40 秒，
 # 期间如果发现 Wi-Fi 被系统自动切回别的网络，会立刻结束等待（见 wait_for_portal）。
 PORTAL_WAIT = 40
-# 校园网在不同区域是不同的 SSID：宿舍楼是 6#SS-WiFi，教学楼是 FYLG-WIFI。
+# 校园网在不同区域是不同的 SSID（宿舍、教学楼各一个）。
 # 只认一个名字的话，换个楼就会"扫不到"——2026-11-23 教学楼实测踩到。
-# 换学校 / 学校改名：往这里加一项就行，程序会自动挑附近可见的那个。
-CAMPUS_SSIDS = ("6#SS-WiFi", "FYLG-WIFI")
-WIFI_SSID = CAMPUS_SSIDS[0]   # 兼容旧代码与文档里的默认名
+# 具体名字现在在文件顶部的 SCHOOL_DEFAULTS / school.json 里配，这里不再写死。
 WIFI_IFACE = "WLAN"      # 无线网卡名称
 
 
@@ -2109,6 +2523,10 @@ def acquire_single_instance_wait(seconds: float = 8.0) -> bool:
 
 
 def _run() -> int:
+    if _SCHOOL_WARN:
+        # 配置文件写坏了不该成为静默的坏结果：记下来，但照样按默认值跑
+        log(_SCHOOL_WARN)
+
     if not acquire_single_instance_wait(8.0):
         # 以前这里只是一行 log 就静默退出，用户看到的就是"双击没反应"。
         # 现在明确告诉用户发生了什么，而不是假装没事。
@@ -2222,10 +2640,15 @@ def _run() -> int:
             log("校园网名单=%s 当前=%s 周围可见=%s"
                 % ("/".join(CAMPUS_SSIDS), origin or "(未连接)",
                    "、".join(visible) if visible else "(扫不到任何网络)"))
-            ui_finish("没搜到校园网",
-                      "周围没搜到校园网\n（%s 都不在附近）\n\n"
-                      "先确认 Wi-Fi 是打开的、人也在校内，再点我一次"
-                      % "、".join(CAMPUS_SSIDS), ok=False)
+            msg = ("周围没搜到校园网\n（%s 都不在附近）\n\n"
+                   "先确认 Wi-Fi 是打开的、人也在校内，再点我一次"
+                   % "、".join(CAMPUS_SSIDS))
+            # 还在用默认配置、又恰好一个都扫不到 —— 很可能根本是别的学校。
+            # 这时候只说"没搜到校园网"会让人以为是自己网的问题。
+            if not os.path.exists(SCHOOL_FILE):
+                msg += ("\n\n如果你不是这个学校的：双击同目录的 "
+                        "Setup-School，改成你们学校的 Wi-Fi 名就行")
+            ui_finish("没搜到校园网", msg, ok=False)
             return 3
 
         log("当前 Wi-Fi=%s，附近校园网是 %s，准备切换"
@@ -2437,14 +2860,65 @@ def _run() -> int:
 def main() -> int:
     """入口：跑完流程后等面板自然关闭，再退出。
 
-    带 --logout 参数时执行"下线"，正常启动时执行"登录"。
+    参数：
+        --logout        执行"下线"
+        --setup-school  交互式设置学校（写 school.json），不登录
+        --detect        只探测认证服务器并打印结果，不写配置
     """
+    args = sys.argv[1:]
     try:
-        if "--logout" in sys.argv[1:]:
+        if "--setup-school" in args:
+            # 这条路径不碰界面，也不该等面板
+            return 0 if school_setup() else 3
+        if "--detect" in args:
+            return _detect_run()
+        if "--logout" in args:
             return _logout_run()
         return _run()
     finally:
-        ui_wait()
+        if "--setup-school" not in args and "--detect" not in args:
+            ui_wait()
+
+
+def _detect_run() -> int:
+    """只找门户、打印结果，不改任何配置。给人排查用。"""
+    k32, opened, owned = _open_console("校园网一键登录 —— 探测认证服务器")
+    if not opened:
+        return 3
+    try:
+        print("当前 Wi-Fi：%s" % (get_current_ssid() or "未连接"))
+        gws = _default_gateways()
+        print("默认网关  ：%s" % ("、".join(gws) if gws else "读不到"))
+        print()
+        if not gws:
+            print("读不到网关。多半是现在没连任何网络。")
+            print("先连上校园网 Wi-Fi 再试。")
+            return 3
+        print("正在扫……（最多十几秒）")
+        hits = discover_portals()
+        print()
+        if not hits:
+            print("没有找到像门户的地址。")
+            print("可能你们学校的认证服务器不在网关网段，")
+            print("问一下同学或网管这个 IP，再用 --setup-school 填进去。")
+            return 1
+        for i, (h, p, rank) in enumerate(hits, 1):
+            note = {2: "像 Dr.COM 门户", 1: "可能", 0: "端口开着，看不出"}[rank]
+            print("  %d) %s:%d   %s" % (i, h, p, note))
+        print()
+        print("要把它写进配置，运行：%s --setup-school"
+              % os.path.basename(sys.executable or "程序"))
+        return 0
+    finally:
+        try:
+            input("\n按回车关闭...")
+        except Exception:
+            pass
+        if owned:                  # 只关自己开的那个
+            try:
+                k32.FreeConsole()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

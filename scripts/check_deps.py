@@ -40,9 +40,9 @@ RUNTIME = [
 
 # 标准库（只列本项目实际可能用到的，够用即可；新增标准库请补这里）
 STDLIB = {
-    "argparse", "base64", "collections", "ctypes", "datetime", "errno",
-    "functools", "glob", "hashlib", "io", "json", "logging", "math", "os",
-    "pathlib", "platform", "random", "re", "shutil", "socket", "string",
+    "argparse", "base64", "collections", "concurrent", "ctypes", "datetime",
+    "errno", "functools", "glob", "hashlib", "io", "json", "logging", "math",
+    "os", "pathlib", "platform", "random", "re", "shutil", "socket", "string",
     "struct", "subprocess", "sys", "tempfile", "threading", "time",
     "traceback", "typing", "urllib", "winreg",
 }

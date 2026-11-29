@@ -1,5 +1,6 @@
 # ── 账号与运行状态：绝对不能提交 ──────────────────────────────
 config.dat                  # DPAPI 加密的账号密码
+school.json                 # 本机学校配置（向导生成，各地不同，不进仓库）
 guard_pause.dat             # 「下线」后的暂停标记
 net_guard.pid
 _flow_test_config.dat       # 测试用临时配置
