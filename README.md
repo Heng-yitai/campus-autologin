@@ -11,7 +11,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4?logo=windows&logoColor=white)](#)
 [![Android](https://img.shields.io/badge/Android-7.0%20~%2014-3DDC84?logo=android&logoColor=white)](#安卓版)
 [![Dependencies](https://img.shields.io/badge/运行时依赖-零必需-blue)](#依赖说明)
-[![Tests](https://img.shields.io/badge/测试-11%2F11%20通过-success)](#测试)
+[![Tests](https://img.shields.io/badge/测试-13%2F13%20通过-success)](#测试)
 
 [功能](#它解决了什么问题) · [快速开始](#快速开始) · [工作原理](#工作原理) · [适配自己的学校](#适配自己的学校) · [故障排查](#故障排查)
 
@@ -54,7 +54,25 @@ Dr.COM 认证的校园网有个烦人的循环：**连上 Wi-Fi → 打开浏览
 
 ## 快速开始
 
-### Windows 桌面版
+### 直接下载 exe（不用装 Python）
+
+到 [Releases](https://github.com/Heng-yitai/campus-autologin/releases/latest) 下
+`CampusAutologin.exe`，单文件，放桌面双击就能用。
+
+国内访问 GitHub 慢的话，在链接前面加上加速站域名：
+
+```
+https://gh-proxy.com/https://github.com/Heng-yitai/campus-autologin/releases/latest/download/CampusAutologin.exe
+```
+
+```
+https://ghfast.top/https://github.com/Heng-yitai/campus-autologin/releases/latest/download/CampusAutologin.exe
+```
+
+这个下载地址总是指向最新版，不用自己挑版本号。下完可以核对同目录的
+`CampusAutologin.exe.sha256`。
+
+### 从源码跑
 
 **环境要求**：Windows 10 / 11，Python 3.8+（实测 3.13）
 
@@ -307,7 +325,7 @@ python scripts/check_deps.py
 python flow_test.py
 ```
 
-11 个场景，全部通过：
+13 个场景，全部通过：
 
 | | 场景 |
 |---|---|
@@ -318,10 +336,14 @@ python flow_test.py
 | D2 | 教学楼：校园网叫另一个名字 |
 | D3 | 已经连着教学楼校园网 → 不切换，直接认证 |
 | E | 切过去连上了、但一直上不了网 → 切回原网络 |
+| E2 | 切过去了但一直拿不到 IP → **不提交认证** |
 | F | 服务器说密码错 → 直接停，不反复重试 |
 | G | 在线数超限（临时） → 自动重试后成功 |
 | H | 服务器说「系统忙」 → 等一会儿再试，第二次成功 |
-| I | 全程一个包都没发出去 |
+| J | Wi-Fi 开关关着 → 直接提示，**不去扫网络假装在找** |
+| J2 | 无线网卡被禁用 / 没有无线网卡 → 单独提示 |
+
+另有一项收尾检查：确认整轮跑下来一个真实数据包都没发出去。
 
 测试自带一份假配置，**不需要真实账号密码就能跑**（克隆下来直接 `python flow_test.py`）。
 
@@ -403,7 +425,7 @@ campus-autologin/
 ├── campus_login.py           主程序：网络判断、切 Wi-Fi、认证、自绘面板（约 2200 行）
 ├── net_guard.py              守护进程：每 60 秒体检，断了自动修
 ├── setup_credentials.py      录入账号密码（DPAPI 加密）
-├── flow_test.py              11 个场景的流程测试（全打桩，不联网）
+├── flow_test.py              13 个场景的流程测试（全打桩，不联网）
 ├── run_login.vbs             静默启动器（不弹黑框）
 ├── run_guard.vbs             守护进程启动器
 ├── 守护-启动.cmd / 停止 / 状态
@@ -411,7 +433,7 @@ campus-autologin/
 ├── icon.ico / icon.png       图标资源
 ├── scripts/
 │   └── check_deps.py         检查运行时是否只用标准库（CI 每次都会跑）
-├── .github/workflows/        CI：Windows 上跑 11 个场景的测试
+├── .github/workflows/        CI：Windows 上跑 13 个场景的测试；推 v* 标签自动打包发 Release
 ├── docs/
 │   ├── 使用说明.md            详细使用文档
 │   └── screenshots/          界面截图
@@ -433,7 +455,7 @@ campus-autologin/
 - 适配了新版 `InterFace.do` 接口。这块缺口最大，谁补上都行
 - macOS / Linux 移植。网络层和 UI 层都得重写，工作量不小
 
-提交前请跑一遍 `python flow_test.py`，确保 11 个场景都还是绿的。
+提交前请跑一遍 `python flow_test.py`，确保 13 个场景都还是绿的。
 
 ---
 
