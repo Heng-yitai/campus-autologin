@@ -2536,7 +2536,9 @@ def _run() -> int:
             "登录面板已经在使用了。\n\n"
             "如果屏幕上没看到它，可能是它被挡在其他窗口后面，"
             "按 Alt+Tab 切换过去；\n"
-            "或者它正在自动修复网络（一般十几秒），稍等再双击一次。",
+            "或者它正在自动修复网络（一般十几秒），稍等再双击一次。\n\n"
+            "另外：新旧两个版本不能同时开。如果刚换了新版，"
+            "先把还在跑的那个关掉（任务栏和右下角托盘里都看一眼）。",
             error=False)
         return 0
 
@@ -2557,11 +2559,47 @@ def _run() -> int:
         cfg = load_config()
     except Exception as e:
         log("配置读取失败: %s" % e)
+        # DPAPI 的密文绑本机 Windows 账户：拷到别的电脑、换账户、重装系统之后
+        # 一定解不开。老代码只说「需要重新配置」就退出，可用户根本没有重新配置的
+        # 入口 —— 只能自己摸索着删文件（2026-11-29 想到这个场景）。
+        # 这里把坏文件改名留档，然后直接拉起首次配置向导，一次走完。
+        if not getattr(sys, "frozen", False):
+            fallback_messagebox(
+                "校园网一键登录",
+                "配置读取失败：%s\n配置文件与本机 Windows 账户绑定，换电脑后需要重新配置。" % e,
+                error=True)
+            return 2
+        backup = CONFIG_FILE + ".bak-" + time.strftime("%Y%m%d%H%M%S")
+        try:
+            os.replace(CONFIG_FILE, backup)
+            log("坏配置已留档: %s" % backup)
+        except Exception as exc:
+            log("坏配置留档失败: %r，直接清除" % (exc,))
+            try:
+                os.remove(CONFIG_FILE)
+            except Exception:
+                pass
         fallback_messagebox(
             "校园网一键登录",
-            "配置读取失败：%s\n配置文件与本机 Windows 账户绑定，换电脑后需要重新配置。" % e,
-            error=True)
-        return 2
+            "读不出已保存的账号密码。\n\n"
+            "这些凭据是跟这台电脑的 Windows 账户绑在一起加密的，\n"
+            "拷贝到别的电脑、换了账户或者重装过系统，就解不开了。\n\n"
+            "旧文件已经另存为 config.dat.bak-开头的一份，没有删掉。\n"
+            "接下来重新问一遍学号和密码，填完照常使用。",
+            error=False)
+        console_setup()
+        if not os.path.exists(CONFIG_FILE):     # 用户没填完就关了窗口
+            return 2
+        try:
+            cfg = load_config()
+        except Exception as exc:
+            log("重新配置后仍读不出来: %r" % (exc,))
+            fallback_messagebox(
+                "校园网一键登录",
+                "重新填写后还是读不出配置，可能是这个文件夹没有写入权限。\n\n"
+                "试试把 exe 挪到桌面或「文档」里再双击一次。",
+                error=True)
+            return 2
 
     log("-" * 46)
     log("启动：账号=%s 运营商=%s" % (cfg["account"], cfg.get("isp", "@telecom")))
