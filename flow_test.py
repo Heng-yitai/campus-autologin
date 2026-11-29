@@ -31,6 +31,13 @@ _safe_console()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import campus_login as C
 
+# 学校配置会被同目录的 school.json 覆盖。测试里 D2/D3 用固定名字验证
+# "教学楼和宿舍不是同一个 SSID"，要是本机恰好有一份别人的 school.json，
+# 断言就会跟着变、测试结果不可复现。所以这里钉死，跟本机配置无关。
+FIXED_SSIDS = ("6#SS-WiFi", "FYLG-WIFI")
+C.CAMPUS_SSIDS = FIXED_SSIDS
+C.WIFI_SSID = FIXED_SSIDS[0]
+
 # 测试绝不能写进真实日志：之前跑测试把假记录混进了 login.log，
 # 让人误以为真跑过（耗时 0.0s、dr1 固定返回）。改成写临时文件。
 _REAL_LOG = C.LOG_FILE

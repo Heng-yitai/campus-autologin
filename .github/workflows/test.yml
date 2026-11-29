@@ -48,13 +48,16 @@ jobs:
         run: python scripts/check_deps.py
 
       - name: 语法检查
-        run: python -m py_compile campus_login.py net_guard.py setup_credentials.py flow_test.py make_icon.py scripts/test_school_config.py
+        run: python -m py_compile campus_login.py net_guard.py setup_credentials.py flow_test.py make_icon.py scripts/test_school_config.py scripts/test_wizard.py
 
       - name: 流程测试（13 个场景，全打桩不联网）
         run: python flow_test.py
 
-      - name: 学校配置加载测试（10 个用例）
+      - name: 学校配置加载测试（11 个用例）
         run: python scripts/test_school_config.py
+
+      - name: 设置学校向导测试（6 个用例）
+        run: python scripts/test_wizard.py
 
       - name: 确认测试没有污染真实日志
         shell: pwsh
