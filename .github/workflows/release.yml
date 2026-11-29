@@ -81,15 +81,18 @@ jobs:
           echo "tag  = $TAG"
           echo "repo = $GITHUB_REPOSITORY"
 
-          # 同 tag 的草稿优先复用 —— 网页上写好的说明不会丢
+          # 这个 tag 上已经有 Release（草稿或已发布）就复用它，没有才新建。
+          # 复用的时候正文照样从 RELEASE_NOTES.md 重新读一次：
+          # 改文案不应该只能靠在网页上手敲。
           RID=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                  --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id" | head -1)
+                  --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
 
           if [ -n "$RID" ]; then
-            echo "复用草稿 id=$RID（保留原有说明），先转成正式发布"
+            echo "复用已有 Release id=$RID"
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RID" -F draft=false > /dev/null
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
           else
-            echo "没有草稿，新建一个"
+            echo "没有，新建一个"
             gh release create "$TAG" \
               --title "校园网一键登录 $TAG" \
               --notes-file RELEASE_NOTES.md \
